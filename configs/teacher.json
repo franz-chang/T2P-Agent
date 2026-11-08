@@ -1,0 +1,8 @@
+{
+  "model_provider": "zhipuai",
+  "model": "glm-5.3-flash",
+  "base_url": "https://open.bigmodel.cn/api/paas/v4",
+  "env_key": "ZAI_API_KEY",
+  "wire_api": "chat_completions",
+  "ca_bundle": "/etc/ssl/certs/ca-certificates.crt"
+}

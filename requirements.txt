@@ -1,0 +1,3 @@
+# Server already has torch 2.4.1+cu121. Install a compatible build if absent.
+torch>=2.4,<3
+
