@@ -2,6 +2,7 @@
 import json
 import os
 import ssl
+import time
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -61,7 +62,7 @@ class ZhipuTeacher:
                           data=json.dumps(payload, ensure_ascii=False).encode(),
                           headers={"Authorization": "Bearer " + self.api_key,
                                    "Content-Type": "application/json"}, method="POST")
-        options = {"timeout": 120}
+        options = {"timeout": float(os.getenv("T2P_API_TIMEOUT", "120"))}
         ca_bundle = self.config.get("ca_bundle")
         if ca_bundle and Path(ca_bundle).is_file():
             options["context"] = ssl.create_default_context(cafile=ca_bundle)
@@ -89,6 +90,63 @@ class ZhipuTeacher:
             raise ValueError("Teacher output must be a JSON object")
         state["evidence_ids"] = self._normalize_evidence_ids(state.get("evidence_ids", []), objective)
         return state
+
+    def infer_action(self, objective, student_output=None):
+        """Return teacher feedback for an on-policy student page.
+
+        Contract: the teacher sees only the frozen objective and the student's
+        proposed output; no isolated next-item label is included.  The result
+        contains a legal preferred action, evidence IDs, and optional action
+        probabilities for reverse-KL OPD.
+        """
+        legal = objective["page_context"]["legal_actions"]
+        allowed = self._allowed_evidence_ids(objective)
+        system = (
+            "You are an on-policy GUI teacher. Inspect the frozen page and the "
+            "student proposal, then return only JSON with preferred_action, "
+            "evidence_ids, rationale, action_distribution. preferred_action must "
+            "be copied exactly from legal_actions. action_distribution is an "
+            "optional list of {action, probability}; probabilities should sum to 1. "
+            "Never use a hidden future item or invent evidence."
+        )
+        payload = {"model": self.config["model"],
+                   "messages": [{"role": "system", "content": system},
+                                {"role": "user", "content": json.dumps({
+                                    "objective_state": objective, "student_output": student_output,
+                                    "legal_actions": legal, "allowed_evidence_ids": allowed}, ensure_ascii=False)}],
+                   "stream": False, "temperature": 0.1, "response_format": {"type": "json_object"}}
+        request = Request(self.base_url + "/chat/completions", data=json.dumps(payload, ensure_ascii=False).encode(),
+                          headers={"Authorization": "Bearer " + self.api_key, "Content-Type": "application/json"}, method="POST")
+        options = {"timeout": float(os.getenv("T2P_API_TIMEOUT", "120"))}
+        ca_bundle = self.config.get("ca_bundle")
+        if ca_bundle and Path(ca_bundle).is_file(): options["context"] = ssl.create_default_context(cafile=ca_bundle)
+        attempts = max(1, int(os.getenv("T2P_API_RETRIES", "3")))
+        last_error = None
+        for attempt in range(attempts):
+            try:
+                with self.transport(request, **options) as response: body = json.load(response)
+                break
+            except HTTPError as error:
+                detail = error.read(1000).decode("utf-8", errors="replace")
+                last_error = RuntimeError("Zhipu teacher action request failed with HTTP %s: %s" % (error.code, detail))
+            except (TimeoutError, OSError) as error:
+                last_error = error
+            if attempt + 1 < attempts:
+                time.sleep(min(2 ** attempt, 8))
+        else:
+            raise RuntimeError("Zhipu teacher action request failed after %d attempts: %s" % (attempts, last_error)) from last_error
+        choices = body.get("choices") or []
+        if not choices: raise ValueError("Teacher action response contains no choices")
+        text = choices[0].get("message", {}).get("content", "").strip()
+        if text.startswith("```"):
+            text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        response = json.loads(text)
+        action = response.get("preferred_action")
+        if action not in legal: raise ValueError("Teacher returned an illegal action")
+        return {"action": action,
+                "evidence_ids": self._normalize_evidence_ids(response.get("evidence_ids", []), objective),
+                "rationale": response.get("rationale", ""),
+                "action_distribution": response.get("action_distribution", [])}
 
     @staticmethod
     def _allowed_evidence_ids(objective):
