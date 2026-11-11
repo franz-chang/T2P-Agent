@@ -13,6 +13,11 @@ from .replay import validate_teacher_state
 DEFAULT_MODEL_PATH = "/home/staff_xiaobo_jin/xbjin_data/models/modelscope-cache/Qwen/Qwen3___5-2B"
 
 
+def tokenizer_from_processor(processor):
+    """Support both Qwen processor wrappers and tokenizer-only checkpoints."""
+    return getattr(processor, "tokenizer", processor)
+
+
 def validate_output(output, objective):
     state = dict(output["subjective_state"])
     state["evidence_ids"] = output.get("retrieval_evidence_ids", [])
@@ -151,9 +156,10 @@ class QwenStudent:
         model = AutoModelForImageTextToText.from_pretrained(self.config.model_path, **kwargs).eval()
         if self.config.adapter_path:
             model = PeftModel.from_pretrained(model, self.config.adapter_path).eval()
-        tokens = processor.tokenizer(render_prompt(objective), return_tensors="pt").to(model.device)
+        tokenizer = tokenizer_from_processor(processor)
+        tokens = tokenizer(render_prompt(objective), return_tensors="pt").to(model.device)
         with torch.inference_mode(): generated = model.generate(**tokens, max_new_tokens=max_new_tokens, do_sample=False)
-        text = processor.tokenizer.decode(generated[0][tokens["input_ids"].shape[1]:], skip_special_tokens=True)
+        text = tokenizer.decode(generated[0][tokens["input_ids"].shape[1]:], skip_special_tokens=True)
         output = _parse_first_json(text)
         if not validate_output(output, objective): raise ValueError("Student emitted invalid or illegal output")
         return output
@@ -166,7 +172,7 @@ class QwenStudent:
         cases = completed_cases(completed_train_cases)
         examples = [{"prompt": render_prompt(x["objective_state"]), "target": target_from_case(x)} for x in cases]
         processor = AutoProcessor.from_pretrained(cfg.model_path, local_files_only=True)
-        tokenizer = processor.tokenizer
+        tokenizer = tokenizer_from_processor(processor)
         if tokenizer.pad_token_id is None: tokenizer.pad_token = tokenizer.eos_token
         # Under torchrun/DDP each process owns one complete quantized replica;
         # ``device_map=auto`` would shard the model and then conflict with
