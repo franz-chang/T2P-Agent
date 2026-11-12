@@ -132,7 +132,8 @@ class LoadedQwenPolicy:
 
 
 def evaluate_policy(policy: Any, sequences: Dict[str, List[str]], prior: Any, items: Dict[str, Any],
-                    max_episodes: int = 200, page_size: int = 12, max_steps: int = 3) -> List[Dict[str, Any]]:
+                    max_episodes: int = 200, page_size: int = 12, max_steps: int = 3,
+                    max_new_tokens: int = 128) -> List[Dict[str, Any]]:
     """Evaluate held-out prefixes; policy must expose an act method."""
     episodes: List[Dict[str, Any]] = []
     for user, sequence in sequences.items():
@@ -144,7 +145,7 @@ def evaluate_policy(policy: Any, sequences: Dict[str, List[str]], prior: Any, it
             parse_error: Optional[str] = None
             while not env.done:
                 try:
-                    output = policy.act(env.objective())
+                    output = policy.act(env.objective(), max_new_tokens=max_new_tokens)
                 except Exception as exc:
                     output = {}
                     parse_error = str(exc)[:300]
@@ -157,6 +158,8 @@ def evaluate_policy(policy: Any, sequences: Dict[str, List[str]], prior: Any, it
                 "valid_actions": sum(int(x["valid"]) for x in env.trajectory),
                 "total_actions": len(env.trajectory), "parse_error": parse_error,
                 "trajectory": env.trajectory})
+            print("browser_episode %d/%d success=%s steps=%d" %
+                  (len(episodes), max_episodes, env.success, env.steps), flush=True)
     return episodes
 
 

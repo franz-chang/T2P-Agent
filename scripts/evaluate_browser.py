@@ -20,20 +20,23 @@ def main():
     parser.add_argument("--max-episodes", type=int, default=200)
     parser.add_argument("--page-size", type=int, default=12)
     parser.add_argument("--max-steps", type=int, default=3)
+    parser.add_argument("--max-new-tokens", type=int, default=128,
+                        help="Bound JSON action generation for reproducible evaluation latency.")
     args = parser.parse_args()
     data, output_dir = Path(args.data), Path(args.output_dir)
     sequences = json.loads((data / (args.split + "_sequences.json")).read_text())
     items = json.loads((data / "items.json").read_text())
     policy = LoadedQwenPolicy(args.model_path, args.adapter)
     episodes = evaluate_policy(policy, sequences, PriorPredictor(args.checkpoint), items,
-                               args.max_episodes, args.page_size, args.max_steps)
+                               args.max_episodes, args.page_size, args.max_steps, args.max_new_tokens)
     output_dir.mkdir(parents=True, exist_ok=True)
     with (output_dir / "browser_eval.jsonl").open("w") as handle:
         for episode in episodes:
             handle.write(json.dumps(episode, ensure_ascii=False) + "\n")
     metrics = summarize_episodes(episodes)
     metrics.update({"split": args.split, "page_size": args.page_size, "max_steps": args.max_steps,
-                    "model_path": args.model_path, "adapter": args.adapter})
+                    "model_path": args.model_path, "adapter": args.adapter,
+                    "max_new_tokens": args.max_new_tokens})
     (output_dir / "browser_metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2))
     print(json.dumps(metrics, ensure_ascii=False))
 
