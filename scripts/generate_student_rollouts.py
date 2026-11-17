@@ -15,6 +15,38 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from t2p.student import _parse_first_json, render_prompt, tokenizer_from_processor, validate_output
 
 
+class _CompleteJSONObjectStopping:
+    """Stop decoding once the first top-level JSON object is complete."""
+    def __init__(self, tokenizer, prompt_length):
+        self.tokenizer = tokenizer
+        self.prompt_length = prompt_length
+
+    def __call__(self, input_ids, scores, **kwargs):
+        text = self.tokenizer.decode(input_ids[0][self.prompt_length:], skip_special_tokens=True)
+        start = text.find("{")
+        if start < 0:
+            return False
+        depth, in_string, escaped = 0, False, False
+        for char in text[start:]:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return True
+        return False
+
+
 def read_done(*paths):
     done = set()
     for path in paths:
@@ -47,7 +79,9 @@ def main():
     output = Path(str(prefix) + "_shard%d.jsonl" % args.shard)
     errors = Path(str(prefix) + "_shard%d.errors.jsonl" % args.shard)
     output.parent.mkdir(parents=True, exist_ok=True)
-    done = read_done(output, errors)
+    existing = list(prefix.parent.glob(prefix.name + "_shard*.jsonl"))
+    existing += list(prefix.parent.glob(prefix.name + "_shard*.errors.jsonl"))
+    done = read_done(*existing)
     rows = []
     for line in Path(args.replay).open():
         if not line.strip():
@@ -71,8 +105,10 @@ def main():
             try:
                 tokenizer = tokenizer_from_processor(processor)
                 tokens = tokenizer(render_prompt(objective), return_tensors="pt").to(model.device)
+                stop = _CompleteJSONObjectStopping(tokenizer, tokens["input_ids"].shape[1])
                 with torch.inference_mode():
-                    sequence = model.generate(**tokens, max_new_tokens=args.max_new_tokens, do_sample=False)
+                    sequence = model.generate(**tokens, max_new_tokens=args.max_new_tokens,
+                                              do_sample=False, stopping_criteria=[stop])
                 text = tokenizer.decode(sequence[0][tokens["input_ids"].shape[1]:],
                                                 skip_special_tokens=True)
                 student_output = _parse_first_json(text)
