@@ -56,20 +56,30 @@ def rollout(args):
     from peft import PeftModel
     from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
     base = Path(args.artifact_dir); output, errors = _paths(base, args.shard, args.output_prefix)
-    done = set()
-    for path in (output, errors):
+    success_ids, error_ids = set(), set()
+    for path, target in ((output, success_ids), (errors, error_ids)):
         if path.exists():
             for line in path.open():
-                if line.strip(): done.add(json.loads(line)["case_id"])
+                if line.strip(): target.add(json.loads(line)["case_id"])
     feedback = _read_jsonl(args.feedback)
-    rows = [x for x in feedback if x["case_id"] not in done and
-            int(hashlib.sha256(x["case_id"].encode()).hexdigest(), 16) % args.shards == args.shard]
+    if args.retry_errors:
+        # Retry only previously rejected groups.  A completed group always wins
+        # over an older error record and is never regenerated.
+        retry_ids = error_ids - success_ids
+        rows = [x for x in feedback if x["case_id"] in retry_ids and
+                int(hashlib.sha256(x["case_id"].encode()).hexdigest(), 16) % args.shards == args.shard]
+        resumed = len(success_ids)
+    else:
+        done = success_ids | error_ids
+        rows = [x for x in feedback if x["case_id"] not in done and
+                int(hashlib.sha256(x["case_id"].encode()).hexdigest(), 16) % args.shards == args.shard]
+        resumed = len(done)
     processor = AutoProcessor.from_pretrained(args.model_path, local_files_only=True)
     quant = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
     model = AutoModelForImageTextToText.from_pretrained(args.model_path, local_files_only=True,
         device_map={"": 0}, quantization_config=quant)
     model = PeftModel.from_pretrained(model, args.adapter).eval()
-    print(f"grpo_rollout_ready shard={args.shard}/{args.shards} pending={len(rows)} resumed={len(done)}", flush=True)
+    print(f"grpo_rollout_ready shard={args.shard}/{args.shards} pending={len(rows)} resumed={resumed} retry_errors={args.retry_errors}", flush=True)
     with output.open("a") as good, errors.open("a") as bad:
         for index, row in enumerate(rows, 1):
             cid, objective = row["case_id"], row["objective_state"]
@@ -203,7 +213,7 @@ def train(args):
 
 def main():
     parser = argparse.ArgumentParser(); sub = parser.add_subparsers(dest="stage", required=True)
-    r = sub.add_parser("rollout"); r.add_argument("--feedback", nargs="+", required=True); r.add_argument("--adapter", required=True); r.add_argument("--artifact-dir", required=True); r.add_argument("--output-prefix", default="grpo_rollouts_v2"); r.add_argument("--model-path", default=DEFAULT_MODEL_PATH); r.add_argument("--shard", type=int, required=True); r.add_argument("--shards", type=int, default=6); r.add_argument("--group-size", type=int, default=4); r.add_argument("--max-new-tokens", type=int, default=384); r.add_argument("--temperature", type=float, default=0.8); r.add_argument("--top-p", type=float, default=0.9)
+    r = sub.add_parser("rollout"); r.add_argument("--feedback", nargs="+", required=True); r.add_argument("--adapter", required=True); r.add_argument("--artifact-dir", required=True); r.add_argument("--output-prefix", default="grpo_rollouts_v2"); r.add_argument("--model-path", default=DEFAULT_MODEL_PATH); r.add_argument("--shard", type=int, required=True); r.add_argument("--shards", type=int, default=6); r.add_argument("--group-size", type=int, default=4); r.add_argument("--max-new-tokens", type=int, default=384); r.add_argument("--temperature", type=float, default=0.8); r.add_argument("--top-p", type=float, default=0.9); r.add_argument("--retry-errors", action="store_true")
     t = sub.add_parser("train"); t.add_argument("--rollouts", nargs="+", required=True); t.add_argument("--init-adapter", required=True); t.add_argument("--output", required=True); t.add_argument("--model-path", default=DEFAULT_MODEL_PATH); t.add_argument("--epochs", type=int, default=1); t.add_argument("--learning-rate", type=float, default=1e-5); t.add_argument("--batch-size", type=int, default=1); t.add_argument("--gradient-accumulation-steps", type=int, default=4); t.add_argument("--max-length", type=int, default=2048); t.add_argument("--clip-epsilon", type=float, default=0.2)
     args = parser.parse_args(); rollout(args) if args.stage == "rollout" else train(args)
 

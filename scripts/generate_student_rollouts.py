@@ -90,6 +90,13 @@ def main():
         cid = case["case_id"]
         if cid not in done and int(hashlib.sha256(cid.encode()).hexdigest(), 16) % args.shards == args.shard:
             rows.append(case)
+    # A resumed pipeline commonly reaches this point with every case already
+    # materialized.  Exit before loading the multi-GB base model so a pure
+    # checkpoint/retry continuation neither consumes nor contends for a GPU.
+    if not rows:
+        print("student_rollout_ready shard=%d/%d pending=0 resumed=%d" %
+              (args.shard, args.shards, len(done)), flush=True)
+        return
     processor = AutoProcessor.from_pretrained(args.model_path, local_files_only=True)
     quant = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                               bnb_4bit_compute_dtype=torch.bfloat16)

@@ -35,18 +35,32 @@ def main():
     parser.add_argument("--shard", type=int, required=True)
     parser.add_argument("--shards", type=int, required=True)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--retry-errors", action="store_true",
+                        help="Retry only previously failed cases; successful cases remain immutable.")
     args = parser.parse_args()
     prefix = Path(args.output_prefix)
     output = Path(str(prefix) + "_shard%d.jsonl" % args.shard)
     errors = Path(str(prefix) + "_shard%d.errors.jsonl" % args.shard)
     output.parent.mkdir(parents=True, exist_ok=True)
-    done = done_ids(output, errors)
-    rows = [row for row in load_rows(args.rollouts)
-            if row["case_id"] not in done and
-            int(hashlib.sha256(row["case_id"].encode()).hexdigest(), 16) % args.shards == args.shard]
+    success_ids = done_ids(output)
+    error_ids = done_ids(errors)
+    if args.retry_errors:
+        # Error files hold only case IDs, so reconstruct their source rows from
+        # the immutable rollout files.  A success always wins over an older error.
+        retry_ids = error_ids - success_ids
+        rows = [row for row in load_rows(args.rollouts)
+                if row["case_id"] in retry_ids and
+                int(hashlib.sha256(row["case_id"].encode()).hexdigest(), 16) % args.shards == args.shard]
+        resumed = len(success_ids)
+    else:
+        done = success_ids | error_ids
+        rows = [row for row in load_rows(args.rollouts)
+                if row["case_id"] not in done and
+                int(hashlib.sha256(row["case_id"].encode()).hexdigest(), 16) % args.shards == args.shard]
+        resumed = len(done)
     teacher = ZhipuTeacher(args.teacher_config)
-    print("teacher_feedback_ready shard=%d/%d pending=%d resumed=%d workers=%d" %
-          (args.shard, args.shards, len(rows), len(done), args.workers), flush=True)
+    print("teacher_feedback_ready shard=%d/%d pending=%d resumed=%d workers=%d retry_errors=%s" %
+          (args.shard, args.shards, len(rows), resumed, args.workers, args.retry_errors), flush=True)
 
     def feedback(rollout):
         cid, objective, student = rollout["case_id"], rollout["objective_state"], rollout["student_output"]
