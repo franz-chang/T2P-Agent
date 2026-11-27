@@ -1,5 +1,6 @@
 """GRU next-item prior M1. User IDs are never model features."""
 import argparse
+import hashlib
 import json
 import random
 from pathlib import Path
@@ -31,6 +32,10 @@ def examples(sequences, vocab, max_len):
         for t in range(1, len(ids)):
             if ids[t]:
                 yield ids[max(0, t - max_len):t], ids[t]
+
+
+def sequence_fingerprint(sequences):
+    return hashlib.sha256(json.dumps(sequences, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def batchify(rows, max_len, device):
@@ -67,7 +72,8 @@ def train(data, out, epochs=3, batch_size=512, max_len=50, dim=128, lr=0.001, ma
             loss_sum += loss.item() * len(y)
         print(json.dumps({"epoch": epoch + 1, "loss": loss_sum / len(rows), "examples": len(rows)}), flush=True)
     torch.save({"state_dict": model.cpu().state_dict(), "n_items": len(vocab),
-                "dim": dim, "max_len": max_len, "vocab": vocab}, out / "m1_gru.pt")
+                "dim": dim, "max_len": max_len, "vocab": vocab,
+                "training_sequences_sha256": sequence_fingerprint(sequences)}, out / "m1_gru.pt")
 
 
 class PriorPredictor:
@@ -76,17 +82,18 @@ class PriorPredictor:
         self.vocab = ckpt["vocab"]
         self.inverse = {v: k for k, v in self.vocab.items()}
         self.max_len = ckpt["max_len"]
+        self.training_sequences_sha256 = ckpt.get("training_sequences_sha256")
         self.model = GRUPrior(ckpt["n_items"], ckpt["dim"])
         self.model.load_state_dict(ckpt["state_dict"])
         self.model.eval()
 
     @torch.no_grad()
-    def topk(self, history, k=20):
-        ids = [self.vocab.get(i, 0) for i in history[-self.max_len:]]
+    def topk(self, history, k=20, *, include_seen=False):
+        ids = [self.vocab[i] for i in history if i in self.vocab][-self.max_len:] or [0]
         x = torch.tensor([ids], dtype=torch.long)
         scores = self.model(x).softmax(-1)[0]
         selected = torch.topk(scores, min(k + len(history), len(self.vocab))).indices.tolist()
-        seen = set(history)
+        seen = set() if include_seen else set(history)
         return [{"item_id": self.inverse[i], "score": round(scores[i].item(), 8)}
                 for i in selected if i in self.inverse and self.inverse[i] not in seen][:k]
 

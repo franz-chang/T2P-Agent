@@ -32,7 +32,7 @@ class ZhipuTeacher:
                 return line.split("=", 1)[1].strip().strip('"\x27')
         return None
 
-    def infer_state(self, objective):
+    def infer_state(self, objective, *, bind_preference_evidence=False):
         # The caller supplies only frozen prefix state; future labels are not accepted.
         groups = sorted({g for card in objective["history_context"] for g in card["groups"]} |
                         {g for card in objective["page_context"]["visible_items"] for g in card["groups"]})
@@ -47,6 +47,8 @@ class ZhipuTeacher:
             "Never infer psychological facts. "
             "The true next item is not available; do not invent one."
         )
+        if bind_preference_evidence:
+            system += " For each preference group, cite a history item or visible page card belonging to that group."
         allowed_evidence_ids = self._allowed_evidence_ids(objective)
         payload = {
             "model": self.config["model"],
@@ -58,6 +60,23 @@ class ZhipuTeacher:
             "temperature": 0.1,
             "response_format": {"type": "json_object"},
         }
+        state = self._request_json(payload)
+        state["evidence_ids"] = self._normalize_evidence_ids(state.get("evidence_ids", []), objective)
+        return state
+
+    def infer_tendency(self, trajectory):
+        from .v2_policy import REFLECTION_INSTRUCTION, reflect_payload
+
+        return self._request_json({
+            "model": self.config["model"],
+            "messages": [{"role": "system", "content": REFLECTION_INSTRUCTION},
+                         {"role": "user", "content": json.dumps(reflect_payload(trajectory), ensure_ascii=False)}],
+            "stream": False, "temperature": 0.1, "response_format": {"type": "json_object"},
+        })
+
+    def _request_json(self, payload):
+        if self.config.get("model") == "glm-5.3-flash":
+            payload = {**payload, "reasoning_effort": "low", "max_tokens": 2048}
         request = Request(self.base_url + "/chat/completions",
                           data=json.dumps(payload, ensure_ascii=False).encode(),
                           headers={"Authorization": "Bearer " + self.api_key,
@@ -88,7 +107,6 @@ class ZhipuTeacher:
         state = json.loads(text)
         if not isinstance(state, dict):
             raise ValueError("Teacher output must be a JSON object")
-        state["evidence_ids"] = self._normalize_evidence_ids(state.get("evidence_ids", []), objective)
         return state
 
     def infer_action(self, objective, student_output=None):
