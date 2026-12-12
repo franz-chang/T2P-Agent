@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from t2p.v2 import Feed, make_replay_case, read_json, read_rows, valid_state, write_json, write_rows
+from t2p.protocol import Feed, make_replay_case, read_json, read_rows, valid_state, write_json, write_rows
 from t2p.prior import PriorPredictor, sequence_fingerprint
 
 base = Path('/data/modelscope_staff_xiaobo_jin/T2P-Agent')

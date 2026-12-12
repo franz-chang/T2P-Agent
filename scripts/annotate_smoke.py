@@ -8,10 +8,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts.run_v2 import trace
+from scripts.run import trace
 from t2p.prior import PriorPredictor
 from t2p.teacher import ZhipuTeacher
-from t2p.v2 import DIRECTIONS, WINDOWS, Feed, ReplayMemory, Tendency, parse_tendency, read_json, read_rows, valid_state, write_json, write_rows
+from t2p.protocol import DIRECTIONS, WINDOWS, Feed, ReplayMemory, Tendency, parse_tendency, read_json, read_rows, valid_state, write_json, write_rows
 
 base = Path("/data/modelscope_staff_xiaobo_jin/T2P-Agent/v2_smoke200")
 source = base / "replay"
@@ -69,7 +69,7 @@ for i, row in enumerate(rows):
     if not eligible:
         continue
     try:
-        from t2p.v2_policy import REFLECTION_INSTRUCTION, reflect_payload
+        from t2p.policy import REFLECTION_INSTRUCTION, reflect_payload
         tendency = teacher._request_json({
             "model": teacher.config["model"],
             "messages": [

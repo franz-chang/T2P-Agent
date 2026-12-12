@@ -65,7 +65,7 @@ class ZhipuTeacher:
         return state
 
     def infer_tendency(self, trajectory):
-        from .v2_policy import REFLECTION_INSTRUCTION, reflect_payload
+        from .policy import REFLECTION_INSTRUCTION, reflect_payload
 
         return self._request_json({
             "model": self.config["model"],
