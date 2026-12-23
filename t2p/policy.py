@@ -1,8 +1,10 @@
 """Shared prompts, constrained action scoring, and QLoRA updates for v2."""
+import hashlib
 import json
 import os
 from pathlib import Path
 
+from .retrieval import support, trim_windows
 from .protocol import UNKNOWN_STATE, action_support, click_items, merge_states, valid_state
 
 
@@ -87,7 +89,10 @@ def reflect_payload(trajectory):
 
 def context_for(objective, state, memory, rag_k, exclude=None, exclude_user=None):
     retrieved = memory.search(objective, state, rag_k, exclude, exclude_user=exclude_user)
-    return {"objective": objective, "state": state, "retrieved": retrieved}
+    context = {"objective": objective, "state": state, "retrieved": retrieved}
+    if getattr(memory, "mode", "legacy") != "legacy":
+        context["memory_mode"] = memory.mode
+    return context
 
 
 def screenshot(page):
@@ -122,6 +127,33 @@ class PromptBudgetExceeded(ValueError):
     """A complete multimodal prompt cannot fit the configured token budget."""
 
 
+def action_code_mode(adapter, trainable):
+    """Keep old snapshots compatible, including when resuming or starting OPD."""
+    if adapter is None:
+        return "per_page_v1" if trainable else "fixed"
+    metadata = Path(adapter) / "action_codes.json"
+    if not metadata.exists():
+        return "fixed"
+    mode = json.loads(metadata.read_text())["mode"]
+    if mode not in ("fixed", "per_page_v1"):
+        raise ValueError(f"Unknown adapter action code layout: {mode}")
+    return mode
+
+
+def action_code_indices(objective, mode):
+    """Map each legal action index to a letter index, independent of labels."""
+    page = objective["page_context"]
+    indices = list(range(len(page["legal_actions"])))
+    if mode == "fixed":
+        return indices
+    if mode != "per_page_v1":
+        raise ValueError(f"Unknown action code layout: {mode}")
+    # Ignore volatile presentation fields such as heat and page render times.
+    key = dumps([objective["history_items"], page["scroll_position"],
+                 [card["item_id"] for card in page["visible_items"]]]).encode()
+    return sorted(indices, key=lambda i: hashlib.sha256(key + bytes([i])).digest())
+
+
 class QwenPolicy:
     def __init__(self, model_path, adapter=None, trainable=False, quantized=True, max_tokens=8192):
         import torch
@@ -129,6 +161,7 @@ class QwenPolicy:
         from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
 
         self.torch = torch
+        self.code_mode = action_code_mode(adapter, trainable)
         self.max_tokens = max_tokens
         self.processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
         self.tokenizer = self.processor.tokenizer
@@ -243,29 +276,38 @@ class QwenPolicy:
         ids = [self.tokenizer.encode(code, add_special_tokens=False) for code in codes]
         if any(len(tokens) != 1 for tokens in ids) or len({tokens[0] for tokens in ids}) != len(ids):
             raise ValueError("Legal action codes must be distinct single tokens")
+        code_indices = action_code_indices(objective, self.code_mode)
+        # Serialize in letter order so list position cannot reveal the answer.
+        by_code = [actions[i] for i in sorted(range(len(actions)), key=code_indices.__getitem__)]
         retrieved = context["retrieved"]
+        indexed = context.get("memory_mode", "legacy") != "legacy" or (
+            bool(retrieved) and "memory_role" in retrieved[0])
         last_error = None
         for count in (len(retrieved), min(3, len(retrieved)), min(1, len(retrieved)), 0):
-            cases = retrieved[:count]
+            cases = trim_windows(retrieved, count)
             def payload_for(compact):
                 # Evidence IDs already appear on the compact objective cards.
                 # Repeating a long citation list wastes the same budget twice.
                 state = {key: value for key, value in context["state"].items()
                          if key != "evidence_ids"}
                 return {"objective": compact, "subjective_state": state,
-                        "retrieved": cases, "support": action_support(cases),
-                        "legal_action_codes": dict(zip(codes, actions))}
+                        "retrieved": cases, "support": support(cases, objective) if indexed else action_support(cases),
+                        "legal_action_codes": dict(zip(codes, by_code))}
             try:
                 encoded = self._encode_objective(
                     "Choose exactly one legal action. Output its single letter code.",
                     objective, context["state"].get("evidence_ids", []),
                     extra_payload=payload_for)
+                # Freeze only evidence that fits, including an empty retrieval.
+                if indexed:
+                    context["retrieved"] = cases
                 break
             except PromptBudgetExceeded as error:
                 last_error = error
         else:
             raise last_error
-        return encoded, [tokens[0] for tokens in ids]
+        # Both SFT targets and inference logits use the original legal-action order.
+        return encoded, [ids[j][0] for j in code_indices]
 
     def _next_action_logits(self, context):
         encoded, ids = self._action_inputs(context)
@@ -365,3 +407,4 @@ class QwenPolicy:
         path.mkdir(parents=True, exist_ok=False)
         self.model.save_pretrained(path)
         self.processor.save_pretrained(path)
+        (path / "action_codes.json").write_text(dumps({"mode": self.code_mode}) + "\n")

@@ -43,7 +43,12 @@ def verify(args):
     selected_targets = [selected]
     write_rows(args.output / "paired_training_targets.jsonl", selected_targets)
     rows = list(read_rows(args.replay_dir / "replay.jsonl"))
-    memory = ReplayMemory(rows, splits["replay"])
+    info = read_json(args.adapter / "t2p_v2.json")
+    mode = info.get("memory_mode", "legacy")
+    if info["rag_k"] != args.rag_k or any(
+            c.get("memory_mode", "legacy") != mode for c in selected["state_candidates"]):
+        raise ValueError("Use matching adapter, targets and retrieval budget")
+    memory = ReplayMemory(rows, splits["replay"], mode=mode)
     supervised = list(examples(rows, list(read_rows(args.replay_dir / "reflections.jsonl")), memory, args.rag_k))
     weights_file = "adapter_model.safetensors"
     original = load_file(str(args.adapter / weights_file))

@@ -303,7 +303,10 @@ def merge_states(states, objective):
 
 
 class ReplayMemory:
-    def __init__(self, rows, replay_users):
+    def __init__(self, rows, replay_users, *, mode="legacy"):
+        from .retrieval import ActionMemory, resolve_mode
+        self.mode = resolve_mode(mode)
+        self.action_memory = None
         self.by_anchor = defaultdict(list)
         self.by_group = defaultdict(list)
         self.by_user = defaultdict(list)
@@ -311,6 +314,8 @@ class ReplayMemory:
             if case.get("split") != "replay" or case.get("user") not in replay_users:
                 raise ValueError("Only replay users can enter RAG")
             self.by_user[case["user"]].append(case)
+            if self.mode != "legacy":
+                continue
             objective = case["objective_state"]
             for anchor in set(self.anchors(objective)) - {None}:
                 self.by_anchor[anchor].append(case)
@@ -319,12 +324,17 @@ class ReplayMemory:
         for sequence in self.by_user.values():
             sequence.sort(key=lambda case: case["prefix_length"])
 
+        if self.mode != "legacy":
+            self.action_memory = ActionMemory(self.by_user, self.mode)
+
     @staticmethod
     def anchors(objective):
         recent = objective["history_items"][-5:]
         return (recent[0], recent[-1]) if recent else (None, None)
 
     def search(self, objective, state, k=5, exclude=None, exclude_user=None, window=2):
+        if self.action_memory is not None:
+            return self.action_memory.search(objective, state, k, exclude, exclude_user, window)
         if k == 0:
             return []
         anchors = self.anchors(objective)

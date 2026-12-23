@@ -17,11 +17,13 @@ from itertools import combinations
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from t2p.data import write_json
+from t2p.decoding import DECODERS, DEFAULT_DECODER, browsing_metrics, choose_action
 from t2p.protocol import (
     SPLITS, UNKNOWN_STATE, CalibrationConfig, Feed, ReplayMemory, Tendency, calibrate, click_items,
     make_replay_case, make_targets, parse_tendency, prefix_refs, prepare_splits,
     read_json, read_rows, trajectory_id, validate_splits, validate_timestamps, write_rows,
 )
+from t2p.retrieval import MODES, resolve_mode
 from t2p.policy import QwenPolicy, context_for, screenshot
 
 
@@ -33,10 +35,11 @@ def candidate_distributions(policy, objective, memory, rag_k, count, exclude_use
     candidates = policy.sample_states(objective, count)
     for candidate in candidates:
         context = context_for(objective, candidate["state"], memory, rag_k, exclude_user=exclude_user)
-        candidate["retrieved"] = context["retrieved"]
         actions, candidate["click_probabilities"] = policy.distributions(context)
-        candidate["action"] = objective["page_context"]["legal_actions"][
-            max(range(len(actions)), key=actions.__getitem__)]
+        candidate["retrieved"] = context["retrieved"]
+        if "memory_mode" in context:
+            candidate["memory_mode"] = context["memory_mode"]
+        candidate["action"], _ = choose_action(objective, actions, "type_greedy")
     return candidates
 
 
@@ -55,7 +58,8 @@ def prefix_feed(feed_for, sequences, user, t):
     return at_prefix(history, user, t) if at_prefix else feed_for(history)
 
 
-def trace(feed, memory, rag_k, rng, policy=None, greedy=False, state_samples=0, exclude_user=None):
+def trace(feed, memory, rag_k, rng, policy=None, greedy=False, state_samples=0, exclude_user=None,
+          *, decoding=None, seed=42):
     trajectory = []
     page_index = 0
     for step in range(1, feed.max_steps + 1):
@@ -70,13 +74,18 @@ def trace(feed, memory, rag_k, rng, policy=None, greedy=False, state_samples=0, 
         else:
             probabilities = [1 / len(legal)] * len(legal)
             clicks = [1 / len(click_items(objective))] * len(click_items(objective))
-        index = (max(range(len(legal)), key=probabilities.__getitem__) if greedy else
-                 rng.choices(range(len(legal)), weights=probabilities)[0])
-        action = legal[index]
+        mode = decoding or ("type_greedy" if greedy else None)
+        if mode is None:
+            # OPD rollouts retain their sequential RNG stream.
+            action = rng.choices(legal, weights=probabilities)[0]
+        else:
+            action, masses = choose_action(objective, probabilities, mode, seed)
         clicked = action["type"] == "CLICK_ITEM"
         event = {"step": step, "context": context, "action": action, "click_probabilities": clicks,
                            "feedback": {"result": "item_opened" if clicked else "navigated",
                                         "done": clicked}}
+        if mode is not None:
+            event.update(decoding=mode, action_probabilities=probabilities, type_probabilities=masses)
         if policy and state_samples:
             candidates = candidate_distributions(policy, objective, memory, rag_k, state_samples, exclude_user)
             event["state_candidates"] = candidates
@@ -207,7 +216,7 @@ def optimize_opd(policy, targets, supervised, args, rng, eta, replay_weight):
                     {"mode": "state", "objective": objective, "target": candidate["state"]},
                     reduction="sum")
             context = {"objective": objective, "state": candidate["state"],
-                       "retrieved": candidate["retrieved"]}
+                       "retrieved": candidate["retrieved"], "memory_mode": candidate.get("memory_mode", "legacy")}
             logits = policy.click_logits(context)
             q = torch.tensor(row["target_conditional_clicks"][index], device=logits.device, dtype=logits.dtype)
             yield weight * torch.nn.functional.kl_div(logits.log_softmax(0), q, reduction="sum")
@@ -331,28 +340,32 @@ def navigation_metrics(episodes):
             "navigation_action_rate": rate(nav_actions, actions)}
 
 
+def browse_episode(args, policy, sequences, user, t, feed_for, memory):
+    """Finish acting before looking up the observed next item."""
+    feed = prefix_feed(feed_for, sequences, user, t)
+    trajectory = trace(feed, memory, args.rag_k, None, policy, exclude_user=user,
+                       decoding=getattr(args, "decoding", DEFAULT_DECODER), seed=args.seed)
+    target = sequences[user][t]
+    chosen = trajectory[-1]["action"].get("item_id") if trajectory else None
+    expected = feed.supervised_action(target)
+    return {"user": user, "prefix_length": t, "target_item": target, "clicked_item": chosen,
+            "success": chosen == target, "reachable": expected is not None,
+            "navigation_required": bool(expected and expected["type"] == "NAVIGATE"),
+            "trajectory": trajectory}
+
+
 def evaluate_adapter(args, adapter, sequences, refs, feed_for, memory, output):
     policy = QwenPolicy(args.model, adapter, max_tokens=args.max_tokens)
     policy.torch.manual_seed(args.seed)
-    rng = random.Random(args.seed)
-    episodes = []
-    for user, t in refs:
-        feed = prefix_feed(feed_for, sequences, user, t)
-        trajectory = trace(feed, memory, args.rag_k, rng, policy, greedy=True, exclude_user=user)
-        target = sequences[user][t]
-        chosen = trajectory[-1]["action"].get("item_id") if trajectory else None
-        expected = feed.supervised_action(target)
-        episodes.append({"user": user, "prefix_length": t, "target_item": target, "clicked_item": chosen,
-                         "success": chosen == target, "reachable": expected is not None,
-                         "navigation_required": bool(expected and expected["type"] == "NAVIGATE"),
-                         "trajectory": trajectory})
+    episodes = [browse_episode(args, policy, sequences, user, t, feed_for, memory) for user, t in refs]
     write_rows(output / "episodes.jsonl", episodes)
     hits = sum(row["success"] for row in episodes)
     metrics = validate_policy(policy, sequences, refs, feed_for, memory, args.rag_k, args.validation_states)
     return {"episodes": len(episodes), "successes": hits, "success_rate": rate(hits, len(episodes)),
             "reachable": sum(row["reachable"] for row in episodes),
             "test_next_item_visible_rate": rate(metrics["visible_targets"], len(episodes)),
-            **metrics, **navigation_metrics(episodes)}
+            "decoding": getattr(args, "decoding", DEFAULT_DECODER), "seed": args.seed,
+            **metrics, **navigation_metrics(episodes), **browsing_metrics(episodes)}
 
 
 def optimize(policy, rows, loss_fn, args, rng):
@@ -479,16 +492,19 @@ def train(args, splits, feed_for):
     from gc import collect
 
     rows = list(read_rows(args.replay_dir / "replay.jsonl"))
-    memory = ReplayMemory(rows, splits["replay"])
+    adapter_info = None
     if args.command != "sft":
         adapter_info = read_json(args.adapter / "t2p_v2.json")
         if (adapter_info.get("protocol") != "t2p-v2" or adapter_info.get("rag_k") != args.rag_k
                 or adapter_info.get("provenance") != args.provenance):
             raise ValueError("Use a v2 adapter trained with the same replay corpus, prior and RAG configuration")
 
+    args.memory_mode = resolve_mode(args.memory_mode, adapter_info)
+    memory = ReplayMemory(rows, splits["replay"], mode=args.memory_mode)
+
     def save_policy(policy, path):
         policy.save(path)
-        write_json(path / "t2p_v2.json", {"protocol": "t2p-v2", "rag_k": args.rag_k,
+        write_json(path / "t2p_v2.json", {"protocol": "t2p-v2", "rag_k": args.rag_k, "memory_mode": args.memory_mode,
                                          "provenance": args.provenance})
 
     if args.command == "act":
@@ -505,9 +521,10 @@ def train(args, splits, feed_for):
         context = context_for(objective, state, memory, args.rag_k if owner is not None else 0,
                               exclude_user=owner)
         probabilities, _ = policy.distributions(context)
-        action = objective["page_context"]["legal_actions"][max(range(len(probabilities)), key=probabilities.__getitem__)]
+        action, masses = choose_action(objective, probabilities, args.decoding, args.seed)
         result = {"subjective_state": {k: v for k, v in state.items() if k != "evidence_ids"}, "action": action,
-                  "evidence_ids": state.get("evidence_ids", []),
+                  "decoding": args.decoding, "seed": args.seed, "type_probabilities": masses,
+                  "action_probabilities": probabilities, "evidence_ids": state.get("evidence_ids", []),
                   "retrieval_evidence_ids": [case["case_id"] for case in context["retrieved"]]}
         write_json(args.output / "action.json", result)
         return result
@@ -745,6 +762,8 @@ def main():
         command.add_argument("--model", required=True)
         command.add_argument("--replay-dir", type=Path, required=True)
         command.add_argument("--rag-k", type=int, default=5)
+        command.add_argument("--memory-mode", choices=MODES,
+                             help="New SFT defaults to dual-v1. Other stages inherit the adapter mode.")
         command.add_argument("--max-tokens", type=int, default=8192)
         if name in ("sft", "opd"):
             command.add_argument("--epochs", type=int, default=1)
@@ -757,6 +776,8 @@ def main():
             command.add_argument("--task-mix-grid", nargs="+", default=("empirical", "1,1,1"))
         if name in ("opd", "evaluate", "act"):
             command.add_argument("--adapter", type=Path, required=True)
+            command.add_argument("--decoding", choices=DECODERS, default=DEFAULT_DECODER,
+                                 help="Browsing decoder for evaluation and act. OPD sampling is unchanged.")
         if name == "act":
             command.add_argument("--objective", type=Path, required=True)
             command.add_argument("--user-id", help="Opaque owner ID, used only to exclude that user's memory")
@@ -861,6 +882,8 @@ def main():
         args.provenance = {**provenance,
                            "replay_sha256": hashlib.sha256((args.replay_dir / "replay.jsonl").read_bytes()).hexdigest()}
     result = replay(args, splits, feed_for) if args.command == "replay" else train(args, splits, feed_for)
+    if args.command != "replay":
+        result["memory_mode"] = args.memory_mode
     write_json(args.output / "manifest.json",
                {"protocol": "t2p-v2", "stage": args.command, "provenance": provenance, **result})
     print(json.dumps(result), flush=True)
